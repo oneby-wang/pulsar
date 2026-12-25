@@ -18,8 +18,12 @@
  */
 package org.apache.pulsar.broker.authentication;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import com.google.common.io.Resources;
+import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -27,6 +31,8 @@ import java.nio.file.Path;
 import java.util.Base64;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import javax.naming.AuthenticationException;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -125,6 +131,40 @@ public class AuthenticationProviderBasicTest {
             assertEquals(provider.authenticate(httpAuthData("BASIC " + credentials)), "superUser2");
         } finally {
             Locale.setDefault(defaultLocale);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testHttpAuthenticationPreservesWrappedFailure() throws Exception {
+        class WrappedFailureBasicProvider extends AuthenticationProviderBasic {
+            private Throwable failure;
+
+            @Override
+            public CompletableFuture<String> authenticateAsync(AuthenticationDataSource authData) {
+                return super.authenticateAsync(authData).exceptionallyCompose(error -> {
+                    failure = error;
+                    // A provider may forward the ExecutionException from a downstream Future.get().
+                    return CompletableFuture.failedFuture(new ExecutionException(error));
+                });
+            }
+        }
+
+        try (var provider = new WrappedFailureBasicProvider()) {
+            ServiceConfiguration config = new ServiceConfiguration();
+            config.getProperties().setProperty("basicAuthConf", basicAuthConf);
+            provider.initialize(AuthenticationProvider.Context.builder().config(config).build());
+            HttpServletRequest request = mock(HttpServletRequest.class);
+            when(request.getRemoteAddr()).thenReturn("127.0.0.1");
+            String credentials = Base64.getEncoder()
+                    .encodeToString("superUser2:wrong".getBytes(StandardCharsets.UTF_8));
+            when(request.getHeader("Authorization")).thenReturn("Basic " + credentials);
+
+            assertThatThrownBy(() -> provider.authenticateHttpRequest(request, null))
+                    .as("HTTP authentication should rethrow the original AuthenticationException")
+                    .isInstanceOf(AuthenticationException.class)
+                    .hasMessage("Unknown user or invalid password")
+                    .isSameAs(provider.failure);
         }
     }
 
