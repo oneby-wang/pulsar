@@ -196,8 +196,9 @@ public interface AuthenticationProvider extends Closeable {
         } catch (AuthenticationException e) {
             throw e;
         } catch (Exception e) {
-            if (e instanceof ExecutionException && e.getCause() instanceof AuthenticationException) {
-                throw (AuthenticationException) e.getCause();
+            if (e instanceof ExecutionException
+                    && FutureUtil.unwrapCompletionException(e) instanceof AuthenticationException authError) {
+                throw authError;
             } else {
                 throw new AuthenticationException("Failed to authentication http request");
             }
