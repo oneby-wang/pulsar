@@ -104,8 +104,7 @@ public class ResourceGroupService implements AutoCloseable{
     public void resourceGroupCreate(String rgName, org.apache.pulsar.common.policies.data.ResourceGroup rgConfig)
       throws PulsarAdminException {
         this.checkRGCreateParams(rgName, rgConfig);
-        ResourceGroup rg = new ResourceGroup(this, rgName, rgConfig);
-        resourceGroupsMap.put(rgName, rg);
+        addResourceGroup(new ResourceGroup(this, rgName, rgConfig));
     }
 
     /**
@@ -118,8 +117,12 @@ public class ResourceGroupService implements AutoCloseable{
                                     ResourceUsagePublisher rgPublisher,
                                     ResourceUsageConsumer rgConsumer) throws PulsarAdminException {
         this.checkRGCreateParams(rgName, rgConfig);
-        ResourceGroup rg = new ResourceGroup(this, rgName, rgConfig, rgPublisher, rgConsumer);
-        resourceGroupsMap.put(rgName, rg);
+        addResourceGroup(new ResourceGroup(this, rgName, rgConfig, rgPublisher, rgConsumer));
+    }
+
+    @VisibleForTesting
+    void addResourceGroup(ResourceGroup resourceGroup) {
+        resourceGroupsMap.put(resourceGroup.resourceGroupName, resourceGroup);
     }
 
     /**
@@ -166,7 +169,7 @@ public class ResourceGroupService implements AutoCloseable{
      *
      * @throws if RG with that name does not exist, or if the RG exists but is still in use.
      */
-    public void resourceGroupDelete(String name) throws PulsarAdminException {
+    public synchronized void resourceGroupDelete(String name) throws PulsarAdminException {
         ResourceGroup rg = this.getResourceGroupInternal(name);
         if (rg == null) {
             throw new PulsarAdminException("Resource group does not exist: " + name);
@@ -220,7 +223,7 @@ public class ResourceGroupService implements AutoCloseable{
      * @param tenantName
      * @throws if the RG does not exist, or if the NS already references the RG.
      */
-    public void registerTenant(String resourceGroupName, String tenantName) throws PulsarAdminException {
+    public synchronized void registerTenant(String resourceGroupName, String tenantName) throws PulsarAdminException {
         ResourceGroup rg = checkResourceGroupExists(resourceGroupName);
 
         // Check that the tenant-name doesn't already have a RG association.
@@ -256,7 +259,7 @@ public class ResourceGroupService implements AutoCloseable{
      * @param tenantName
      * @throws if the RG does not exist, or if the tenant does not references the RG yet.
      */
-    public void unRegisterTenant(String resourceGroupName, String tenantName) throws PulsarAdminException {
+    public synchronized void unRegisterTenant(String resourceGroupName, String tenantName) throws PulsarAdminException {
         ResourceGroup rg = checkResourceGroupExists(resourceGroupName);
 
         ResourceGroupOpStatus status = rg.registerUsage(tenantName, ResourceGroupRefTypes.Tenants, false,
@@ -283,7 +286,8 @@ public class ResourceGroupService implements AutoCloseable{
      * @param fqNamespaceName (i.e., in "tenant/Namespace" format)
      * @throws if the RG does not exist, or if the NS already references the RG.
      */
-    public void registerNameSpace(String resourceGroupName, NamespaceName fqNamespaceName) throws PulsarAdminException {
+    public synchronized void registerNameSpace(String resourceGroupName, NamespaceName fqNamespaceName)
+            throws PulsarAdminException {
         ResourceGroup rg = checkResourceGroupExists(resourceGroupName);
 
         // Check that the NS-name doesn't already have a RG association.
@@ -319,7 +323,7 @@ public class ResourceGroupService implements AutoCloseable{
      * @param fqNamespaceName i.e., in "tenant/Namespace" format)
      * @throws if the RG does not exist, or if the NS does not references the RG yet.
      */
-    public void unRegisterNameSpace(String resourceGroupName, NamespaceName fqNamespaceName)
+    public synchronized void unRegisterNameSpace(String resourceGroupName, NamespaceName fqNamespaceName)
             throws PulsarAdminException {
         ResourceGroup rg = checkResourceGroupExists(resourceGroupName);
 
@@ -919,7 +923,8 @@ public class ResourceGroupService implements AutoCloseable{
     private final java.util.concurrent.atomic.AtomicBoolean schedulersRunning =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
-    // Guards registration changes and the start, stop, and rescheduling of the periodic tasks.
+    // The service monitor serializes reference changes with deletion. Take it before schedulersLock,
+    // which keeps registration maps consistent with the start, stop, and rescheduling of periodic tasks.
     private final Object schedulersLock = new Object();
 
     // The maximum number of successive rounds that we can suppress reporting local usage, because there was no
