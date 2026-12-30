@@ -42,9 +42,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerAlreadyClosedException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerTerminatedException;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
@@ -72,6 +75,7 @@ import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.common.policies.data.ClusterDataImpl;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.websocket.data.ProducerAck;
 import org.apache.pulsar.websocket.data.ProducerAcks;
 import org.apache.pulsar.websocket.data.ProducerMessage;
 import org.apache.pulsar.websocket.data.ProducerMessages;
@@ -178,16 +182,24 @@ public class TopicsOwnBrokerTest extends MockedPulsarServiceBaseTest {
                 + "/" + testTopicName, false).thenAccept(topic -> {
             try {
                 PersistentTopic mockPersistentTopic = spy((PersistentTopic) topic.get());
+                int successfulMessageCount = 2;
+                var failures = List.of(
+                        new BrokerServiceException.TopicFencedException("Fake exception"),
+                        new BrokerServiceException.NotAllowedException("Exceed maximum message size"),
+                        new BrokerServiceException.TopicClosedException(
+                                new ManagedLedgerAlreadyClosedException("Ledger closed")),
+                        new BrokerServiceException.TopicTerminatedException(
+                                new ManagedLedgerTerminatedException("Ledger terminated")));
                 AtomicInteger count = new AtomicInteger();
                 doAnswer(new Answer() {
                     @Override
                     public Object answer(InvocationOnMock invocationOnMock) throws Throwable {
                         Topic.PublishContext publishContext = invocationOnMock.getArgument(1);
-                        if (count.getAndIncrement() < 2) {
-                            publishContext.completed(null, -1, -1);
+                        int index = count.getAndIncrement();
+                        if (index < successfulMessageCount) {
+                            publishContext.completed(null, 7, index);
                         } else {
-                            publishContext.completed(new BrokerServiceException.TopicFencedException("Fake exception"),
-                                    -1, -1);
+                            publishContext.completed(failures.get(index - successfulMessageCount), -1, -1);
                         }
                         return null;
                     }
@@ -211,7 +223,11 @@ public class TopicsOwnBrokerTest extends MockedPulsarServiceBaseTest {
                         + "{\"key\":\"my-key\",\"payload\":\"RestProducer:3\","
                         + "\"eventTime\":1603045262772,\"sequenceId\":3},"
                         + "{\"key\":\"my-key\",\"payload\":\"RestProducer:4\","
-                        + "\"eventTime\":1603045262772,\"sequenceId\":4}]";
+                        + "\"eventTime\":1603045262772,\"sequenceId\":4},"
+                        + "{\"key\":\"my-key\",\"payload\":\"RestProducer:5\","
+                        + "\"eventTime\":1603045262772,\"sequenceId\":5},"
+                        + "{\"key\":\"my-key\",\"payload\":\"RestProducer:6\","
+                        + "\"eventTime\":1603045262772,\"sequenceId\":6}]";
                 producerMessages.setMessages(TopicsTest.createMessages(message));
                 // Previous request should trigger namespace bundle loading, retry produce.
                 topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
@@ -222,29 +238,64 @@ public class TopicsOwnBrokerTest extends MockedPulsarServiceBaseTest {
                 Object responseEntity = responseCaptor.getValue().getEntity();
                 Assert.assertTrue(responseEntity instanceof ProducerAcks);
                 ProducerAcks response = (ProducerAcks) responseEntity;
-                Assert.assertEquals(response.getMessagePublishResults().size(), 4);
-                int errorResponse = 0;
-                for (int index = 0; index < response.getMessagePublishResults().size(); index++) {
-                    int errorCode = response.getMessagePublishResults().get(index).getErrorCode();
-                    if (0 == errorCode) {
-                        Assert.assertEquals(Integer.parseInt(response.getMessagePublishResults().get(index)
-                                .getMessageId().split(":")[2]), -1);
-                        Assert.assertTrue(response.getMessagePublishResults().get(index)
-                                .getMessageId().length() > 0);
-                    } else {
-                        errorResponse++;
-                        Assert.assertEquals(errorCode, 2);
-                        Assert.assertEquals(response.getMessagePublishResults().get(index).getErrorMsg(),
-                                "org.apache.pulsar.broker.service.BrokerServiceException$"
-                                         + "TopicFencedException: Fake exception");
-                    }
+                var results = response.getMessagePublishResults();
+                assertThat(results).extracting(ProducerAck::getErrorCode).containsExactly(0, 0, 2, 1, 2, 1);
+                assertThat(results).extracting(ProducerAck::getMessageId)
+                        .containsExactly("7:0:-1", "7:1:-1", null, null, null, null);
+                var json = ObjectMapperFactory.getMapper().getObjectMapper().valueToTree(results);
+                assertThat(json.get(0).path("messageId").asText()).isEqualTo("7:0:-1");
+                assertThat(json.get(1).path("messageId").asText()).isEqualTo("7:1:-1");
+                for (int index = successfulMessageCount; index < results.size(); index++) {
+                    assertThat(results.get(index).getErrorMsg())
+                            .as("messagePublishResults[%d].errorMsg", index)
+                            .isEqualTo(failures.get(index - successfulMessageCount).toString());
+                    assertThat(json.get(index).has("messageId"))
+                            .as("messagePublishResults[%d] contains messageId", index)
+                            .isFalse();
                 }
-                // Add entry start to fail after 2nd operation, we published 4 msg so expecting 2 error response.
-                Assert.assertTrue(errorResponse == 2);
             } catch (Throwable e) {
                 Assert.fail(e.getMessage());
             }
         }).get();
+    }
+
+    @DataProvider
+    public Object[][] partitionLoadFailures() {
+        return new Object[][]{
+                {new BrokerServiceException.ServiceUnitNotReadyException("Ownership changed"), 2},
+                {new BrokerServiceException.PersistenceException("Failed to open ledger"), 2},
+                {new TimeoutException("Topic load timed out"), 2},
+                {new BrokerServiceException.TopicNotFoundException("Topic not owned by current broker."), 1},
+                {new BrokerServiceException.TopicMigratedException("Topic already migrated"), 1},
+                {new BrokerServiceException("Topic policies cache initialization aborted"), 2},
+        };
+    }
+
+    @Test(dataProvider = "partitionLoadFailures")
+    public void testProduceToPartitionWhenLoadFails(Exception expectedFailure, int expectedCode) throws Exception {
+        TopicName topic = TopicName.get("persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName);
+        admin.topics().createPartitionedTopic(topic.toString(), 2);
+        admin.schemas().createSchema(topic.toString(), Schema.STRING.getSchemaInfo());
+        BrokerService brokerService = spy(pulsar.getBrokerService());
+        // getTopic(..., false) returns an empty result for a missing partition. REST creates the exception.
+        CompletableFuture<Optional<Topic>> topicFuture =
+                expectedFailure instanceof BrokerServiceException.TopicNotFoundException
+                        ? CompletableFuture.completedFuture(Optional.empty())
+                        : CompletableFuture.failedFuture(expectedFailure);
+        doReturn(topicFuture).when(brokerService).getTopic(topic.getPartition(1).toString(), false);
+        doReturn(brokerService).when(pulsar).getBrokerService();
+
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopicPartition(asyncResponse, testTenant, testNamespace, testTopicName,
+                1, false, createStringMessage());
+        ArgumentCaptor<Response> response = ArgumentCaptor.forClass(Response.class);
+        verify(asyncResponse, timeout(5000)).resume(response.capture());
+        assertThat(response.getValue().getStatus()).isEqualTo(200);
+        var results = ((ProducerAcks) response.getValue().getEntity()).getMessagePublishResults();
+        assertThat(results).hasSize(1);
+        assertThat(results.get(0).getMessageId()).isNull();
+        assertThat(results.get(0).getErrorCode()).isEqualTo(expectedCode);
+        assertThat(results.get(0).getErrorMsg()).isEqualTo(expectedFailure.toString());
     }
 
     @Test

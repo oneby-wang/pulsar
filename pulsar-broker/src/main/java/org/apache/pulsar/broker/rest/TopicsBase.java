@@ -55,7 +55,6 @@ import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.io.DatumReader;
 import org.apache.avro.io.Decoder;
 import org.apache.avro.io.DecoderFactory;
-import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.PulsarServerException;
@@ -113,6 +112,9 @@ import org.apache.pulsar.websocket.data.ProducerMessages;
  * Contains methods used by REST api to producer/consumer/read messages to/from pulsar topics.
  */
 public class TopicsBase extends PersistentTopicsBase {
+    private static final int NON_RETRYABLE_ERROR = 1;
+    private static final int RETRYABLE_ERROR = 2;
+
     private static String defaultProducerName = "RestProducer";
 
     protected RestProducerContext restProducerContext() {
@@ -396,13 +398,15 @@ public class TopicsBase extends PersistentTopicsBase {
         }
     }
 
-    // Return error code depends on exception we got indicating if client should retry with same broker.
     private static void extractException(Exception e, ProducerAck produceMessageResult) {
-        if (!(e instanceof BrokerServiceException.TopicFencedException && e instanceof ManagedLedgerException)) {
-            produceMessageResult.setErrorCode(2);
-        } else {
-            produceMessageResult.setErrorCode(1);
-        }
+        Throwable cause = FutureUtil.unwrapCompletionException(e);
+        boolean nonRetryable = cause instanceof BrokerServiceException.TopicTerminatedException
+                || cause instanceof BrokerServiceException.NotAllowedException
+                || cause instanceof BrokerServiceException.TopicNotFoundException
+                || cause instanceof BrokerServiceException.TopicMigratedException;
+
+        produceMessageResult.setMessageId(null);
+        produceMessageResult.setErrorCode(nonRetryable ? NON_RETRYABLE_ERROR : RETRYABLE_ERROR);
         produceMessageResult.setErrorMsg(e.getMessage());
     }
 
