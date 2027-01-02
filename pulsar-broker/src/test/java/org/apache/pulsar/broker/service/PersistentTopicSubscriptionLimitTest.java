@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service;
 import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructorArgsRecordingInvocations;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -396,14 +397,15 @@ public class PersistentTopicSubscriptionLimitTest {
 
         var liveSubscriptions = topic.getSubscriptions();
         assertThat(liveSubscriptions).containsOnlyKeys(existingSubscriptionName, compactionSubscriptionName);
-        // At limit 1, use the size after removal. The existing subscription alone must block the new one.
-        // At limit 2, use the size before removal. Compaction must not block the new subscription.
-        var subscriptionsForLimitCheck = maxSubscriptionsPerTopic == 1
-                ? liveSubscriptions : Map.copyOf(liveSubscriptions);
+        var subscriptionsForLimitCheck = trackMockForCleanup(mock(Map.class, delegatesTo(liveSubscriptions)));
         doAnswer(ignored -> {
+            int sizeBeforeRemoval = liveSubscriptions.size();
             deleteCursorCallbackCaptor.getValue().deleteCursorComplete(null);
-            return subscriptionsForLimitCheck;
-        }).doCallRealMethod().when(topic).getSubscriptions();
+            // At limit 1, the existing subscription alone must block the new one.
+            // At limit 2, the count before removal includes compaction and must still allow the new one.
+            return maxSubscriptionsPerTopic == 1 ? liveSubscriptions.size() : sizeBeforeRemoval;
+        }).doAnswer(delegatesTo(liveSubscriptions)).when(subscriptionsForLimitCheck).size();
+        doReturn(subscriptionsForLimitCheck).when(topic).getSubscriptions();
 
         if (maxSubscriptionsPerTopic == 1) {
             requestSubscriptionAndAssertLimitExceeded(newSubscriptionName, SubscriptionMode.Durable);
@@ -437,14 +439,14 @@ public class PersistentTopicSubscriptionLimitTest {
         assertThatThrownBy(() -> firstSubscriptionFuture.get(30, TimeUnit.SECONDS)).hasRootCause(cursorOpenFailure);
 
         assertThat(duplicateSubscriptionFuture).isNotDone();
-        assertThatThrownBy(() -> topic.createSubscription(
+        assertThatThrownBy(() -> topic.createNewSubscription(
                 retrySubscriptionName, InitialPosition.Latest, false, Map.of())
                 .get(30, TimeUnit.SECONDS)).hasRootCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
         verifyNoCursorOpenAttempted(retrySubscriptionName);
 
         // Once both opens fail, retrying the rejected subscription must succeed immediately.
         var immediateRetryFuture = duplicateSubscriptionFuture.exceptionallyCompose(error ->
-                topic.createSubscription(retrySubscriptionName, InitialPosition.Latest, false, Map.of()));
+                topic.createNewSubscription(retrySubscriptionName, InitialPosition.Latest, false, Map.of()));
         duplicateCursorOpenCallback.openCursorFailed(cursorOpenFailure, null);
         assertThatThrownBy(() -> duplicateSubscriptionFuture.get(30, TimeUnit.SECONDS)).hasRootCause(cursorOpenFailure);
         immediateRetryFuture.get(30, TimeUnit.SECONDS);
