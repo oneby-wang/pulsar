@@ -1318,12 +1318,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                                                    Map<String, String> subscriptionProperties,
                                                                    boolean failIfExists) {
         CompletableFuture<Subscription> subscriptionFuture = new CompletableFuture<>();
-        if (checkMaxSubscriptionsPerTopicExceed(subscriptionName)) {
-            subscriptionFuture.completeExceptionally(new NotAllowedException(
-                    "Exceed the maximum number of subscriptions of the topic: " + topic));
-            return subscriptionFuture;
-        }
-
         Map<String, Long> properties = PersistentSubscription.getBaseCursorProperties(replicated);
         OpenCursorCallback callback = new OpenCursorCallback() {
             @Override
@@ -1395,6 +1389,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         boolean nonDurableSubscriptionExists;
         Throwable cursorOpenFailure = null;
         synchronized (ledger) {
+            if (checkMaxSubscriptionsPerTopicExceed(subscriptionName)) {
+                return FutureUtil.failedFuture(new NotAllowedException(
+                        "Exceed the maximum number of subscriptions of the topic: " + topic));
+            }
             PersistentSubscription subscription = subscriptions.get(subscriptionName);
             nonDurableSubscriptionExists = subscription != null && subscription.getCursor() != null
                     && !subscription.getCursor().isDurable();
@@ -1429,13 +1427,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 .log("Creating non-durable subscription at msg id");
 
         CompletableFuture<Subscription> subscriptionFuture = new CompletableFuture<>();
-        if (checkMaxSubscriptionsPerTopicExceed(subscriptionName)) {
-            subscriptionFuture.completeExceptionally(new NotAllowedException(
-                    "Exceed the maximum number of subscriptions of the topic: " + topic));
-            return subscriptionFuture;
-        }
-
         synchronized (ledger) {
+            if (checkMaxSubscriptionsPerTopicExceed(subscriptionName)) {
+                return FutureUtil.failedFuture(new NotAllowedException(
+                        "Exceed the maximum number of subscriptions of the topic: " + topic));
+            }
             if (pendingDurableCursorOpens.containsKey(subscriptionName)) {
                 return FutureUtil.failedFuture(
                         new NotAllowedException("Durable subscription with the same name is being created."));
@@ -6070,23 +6066,49 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return messageDeduplication;
     }
 
+    // Callers hold the ledger lock through the check and the reservation or registration of the name.
+    // Concurrent removals may cause us to count a subscription that is being removed, but cannot
+    // cause us to admit an extra subscription.
     private boolean checkMaxSubscriptionsPerTopicExceed(String subscriptionName) {
         if (isSystemTopic() || isCompactionSubscription(subscriptionName)) {
             return false;
         }
-        //Existing subscriptions are not affected
+        // Existing subscriptions are not affected.
         if (StringUtils.isNotEmpty(subscriptionName) && getSubscription(subscriptionName) != null) {
             return false;
         }
 
-        Integer maxSubsPerTopic  = topicPolicies.getMaxSubscriptionsPerTopic().get();
-
-        if (maxSubsPerTopic != null && maxSubsPerTopic > 0) {
-            int compactionSubscriptionCount = subscriptions.containsKey(COMPACTION_SUBSCRIPTION) ? 1 : 0;
-            return subscriptions.size() - compactionSubscriptionCount >= maxSubsPerTopic;
+        Integer maxSubsPerTopic = topicPolicies.getMaxSubscriptionsPerTopic().get();
+        if (maxSubsPerTopic == null || maxSubsPerTopic <= 0) {
+            return false;
         }
 
-        return false;
+        if (pendingDurableCursorOpens.isEmpty()) {
+            int registeredCount = getSubscriptions().size();
+            if (registeredCount < maxSubsPerTopic) {
+                return false;
+            }
+            if (registeredCount > maxSubsPerTopic) {
+                return true;
+            }
+            // At the limit, the registered count may include the compaction subscription.
+        }
+
+        Set<String> pendingNames = pendingDurableCursorOpens.keySet();
+        if (pendingNames.contains(subscriptionName)) {
+            return false;
+        }
+
+        // A cursor callback can register a subscription without the ledger lock, but must acquire
+        // it to release the pending name. Count pending names first and skip them below so that
+        // each name is counted exactly once, even if registration happens during the scan.
+        int subscriptionCount = pendingNames.size() - (pendingNames.contains(COMPACTION_SUBSCRIPTION) ? 1 : 0);
+        for (String name : subscriptions.keySet()) {
+            if (!isCompactionSubscription(name) && !pendingNames.contains(name)) {
+                subscriptionCount++;
+            }
+        }
+        return subscriptionCount >= maxSubsPerTopic;
     }
 
     public boolean checkSubscriptionTypesEnable(SubType subType) {
